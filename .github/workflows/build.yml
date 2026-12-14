@@ -1,0 +1,114 @@
+# Builds an arm64 image of https://github.com/voron69-bit/Stepifi (STL to STEP converter) and
+# pushes it to this repository's ghcr.io namespace: ghcr.io/<owner>/<repo>/stepifi:<tag>.
+#
+# Upstream publishes voron69bit/stepifi for linux/amd64 only. Nothing of upstream is copied here:
+# the action checks it out at a tag and builds its own Dockerfile for linux/arm64, natively on an
+# arm64 runner (no QEMU).
+name: Build arm64
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Upstream tag to build (default: the latest vX.Y.Z)'
+        default: ''
+        required: false
+      force:
+        description: Build even if the tag is already published
+        type: boolean
+        default: false
+  schedule:
+    - cron: '41 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-arm64
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: voron69-bit/Stepifi
+  # The image path: ghcr.io/<owner>/<repository>/stepifi.
+  IMAGE: ghcr.io/${{ github.repository }}/stepifi
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      build: ${{ steps.resolve.outputs.build }}
+    steps:
+      # Reading a private package needs a login too.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Resolve the tag and whether there is anything to do
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ github.event.inputs.ref }}
+          INPUT_FORCE: ${{ github.event.inputs.force }}
+        run: |
+          tag="${INPUT_REF}"
+          if [ -z "$tag" ]; then
+            # Highest semver tag of upstream, whatever the order of the API.
+            tag="$(gh api "repos/${UPSTREAM}/tags" --paginate --jq '.[].name' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
+          fi
+          [ -n "$tag" ] || { echo "no upstream tag found" >&2; exit 1; }
+
+          # Skip a tag that is published already, unless forced.
+          build=true
+          if [ "${INPUT_FORCE}" != "true" ] && docker buildx imagetools inspect "${IMAGE}:${tag}" >/dev/null 2>&1; then
+            build=false
+          fi
+          {
+            echo "tag=$tag"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+          echo "upstream $tag, build=$build"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    # Native arm64: no emulation.
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Check the runner
+        run: test "$(uname -m)" = aarch64
+
+      - name: Checkout upstream
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ env.TAG }}
+          path: upstream
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Upstream's own Dockerfile, unchanged.
+      - name: Build and push
+        run: |
+          docker buildx build \
+            --platform linux/arm64 \
+            --label "org.opencontainers.image.source=https://github.com/${UPSTREAM}" \
+            --label "org.opencontainers.image.version=${TAG}" \
+            --tag "${IMAGE}:${TAG}" \
+            --push upstream
+          echo "Published: ${IMAGE}:${TAG}"
